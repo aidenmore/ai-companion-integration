@@ -81,14 +81,16 @@ curl http://127.0.0.1:3000/api/characters \
   -H "Authorization: Bearer $COMPANION_API_TOKEN"
 
 # Get character details + relationship state
-curl http://localhost:3000/api/characters/:id
+curl http://127.0.0.1:3000/api/characters/:id \
+  -H "Authorization: Bearer $COMPANION_API_TOKEN"
 ```
 
 ### Chat
 ```bash
 # Chat with your companion
-curl -X POST http://localhost:3000/api/chat \
+curl -X POST http://127.0.0.1:3000/api/chat \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $COMPANION_API_TOKEN" \
   -d '{
     "characterId": "my-girlfriend",
     "message": "Hey sweetie, how was your day?"
@@ -112,28 +114,33 @@ curl -X POST http://localhost:3000/api/chat \
 ### Relationship
 ```bash
 # View relationship state
-curl http://localhost:3000/api/relationship/:characterId
+curl http://127.0.0.1:3000/api/relationship/:characterId \
+  -H "Authorization: Bearer $COMPANION_API_TOKEN"
 
 # Save a fact about the user (long-term memory)
-curl -X POST http://localhost:3000/api/relationship/:characterId/fact \
+curl -X POST http://127.0.0.1:3000/api/relationship/:characterId/fact \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $COMPANION_API_TOKEN" \
   -d '{"fact": "User loves strawberry ice cream"}'
 ```
 
 ### Games
 ```bash
 # List available game integrations
-curl http://localhost:3000/api/games
+curl http://127.0.0.1:3000/api/games \
+  -H "Authorization: Bearer $COMPANION_API_TOKEN"
 
 # Start a game
-curl -X POST http://localhost:3000/api/games/minecraft/start
+curl -X POST http://127.0.0.1:3000/api/games/minecraft/start \
+  -H "Authorization: Bearer $COMPANION_API_TOKEN"
 ```
 
 ### Voice (TTS)
 ```bash
 # Text-to-speech via ElevenLabs
-curl -X POST http://localhost:3000/api/tts \
+curl -X POST http://127.0.0.1:3000/api/tts \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $COMPANION_API_TOKEN" \
   -d '{"text": "I love you!", "voice": "kgG7dCoKCfLehAPWkJOE"}' \
   --output response.mp3
 ```

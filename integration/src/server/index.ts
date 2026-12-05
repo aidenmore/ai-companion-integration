@@ -45,6 +45,7 @@ import {
 import { RelationshipEngine } from '../relationship/eros-bridge'
 import {
   MAX_IMPORT_BYTES,
+  bearerToken,
   createImportScratchDir,
   generateApiToken,
   importScratchPath,
@@ -169,20 +170,20 @@ export class CompanionServer {
 
   private setupMiddleware(corsOrigin: string | string[] | boolean): void {
     this.app.use(cors({ origin: corsOrigin }))
-    this.app.use(express.json({ limit: '12mb' }))
     this.app.use((req, res, next) => {
       if (req.method === 'GET' && req.path === '/') {
         next()
         return
       }
-      const header = req.header('authorization') || ''
-      const presented = header.startsWith('Bearer ') ? header.slice('Bearer '.length) : ''
+      const presented = bearerToken(req.header('authorization') || '')
       if (!tokensMatch(presented, this.token)) {
         res.status(401).json({ error: 'unauthorized' })
         return
       }
       next()
     })
+    // Authenticate before parsing so an unauthenticated caller cannot force a large JSON parse.
+    this.app.use(express.json({ limit: '12mb' }))
   }
 
   private setupRoutes(): void {
@@ -440,8 +441,13 @@ export class CompanionServer {
         return
       }
 
+      const voiceId = typeof voice === 'string' && voice.length > 0 ? voice : 'kgG7dCoKCfLehAPWkJOE'
+      if (!/^[A-Za-z0-9]{10,40}$/.test(voiceId)) {
+        res.status(400).json({ error: 'invalid voice' })
+        return
+      }
+
       try {
-        const voiceId = voice || 'kgG7dCoKCfLehAPWkJOE' // Default VGF voice
         const response = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`, {
           method: 'POST',
           headers: {
@@ -472,9 +478,7 @@ export class CompanionServer {
     this.io.use((socket, next) => {
       const authToken = typeof socket.handshake.auth?.token === 'string' ? socket.handshake.auth.token : ''
       const header = socket.handshake.headers.authorization
-      const headerToken = typeof header === 'string' && header.startsWith('Bearer ')
-        ? header.slice('Bearer '.length)
-        : ''
+      const headerToken = bearerToken(typeof header === 'string' ? header : undefined)
       if (!tokensMatch(authToken || headerToken, this.token)) {
         next(new Error('unauthorized'))
         return

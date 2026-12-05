@@ -1,12 +1,15 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import * as fs from 'node:fs'
+import { BlockList, isIP } from 'node:net'
 import * as os from 'node:os'
 import * as path from 'node:path'
 
 /** Decoded character-card uploads larger than this are rejected. */
 export const MAX_IMPORT_BYTES = 8 * 1024 * 1024
 
-const LOOPBACKS = new Set(['127.0.0.1', '::1'])
+const LOOPBACK = new BlockList()
+LOOPBACK.addSubnet('127.0.0.0', 8, 'ipv4')
+LOOPBACK.addAddress('::1', 'ipv6')
 
 export function tokensMatch(presented: string, expected: string): boolean {
   if (!presented || !expected) return false
@@ -15,24 +18,29 @@ export function tokensMatch(presented: string, expected: string): boolean {
   return timingSafeEqual(a, b)
 }
 
+/** RFC 7235 auth schemes are case-insensitive. Returns '' when the header is not Bearer. */
+export function bearerToken(header: string | undefined): string {
+  if (!header) return ''
+  const match = /^Bearer\s+(\S+)\s*$/i.exec(header.trim())
+  return match?.[1] ?? ''
+}
+
 export function generateApiToken(): string {
   return randomBytes(24).toString('base64url')
 }
 
-function isNumericAddress(host: string): boolean {
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
-    return host.split('.').every((part) => {
-      const n = Number(part)
-      return n >= 0 && n <= 255 && String(n) === String(Number(part))
-    })
-  }
-  return host.includes(':') && /^[0-9a-fA-F:]+$/.test(host)
+function isLoopbackAddress(host: string): boolean {
+  if (host.includes('%')) return false
+  const kind = isIP(host)
+  if (kind === 4) return LOOPBACK.check(host, 'ipv4')
+  if (kind === 6) return LOOPBACK.check(host, 'ipv6')
+  return false
 }
 
 /**
  * Default to numeric loopback. Off-loopback binds require an explicit opt-in
- * and a configured API token. Hostnames are rejected so "localhost" aliases
- * and DNS rebinding cannot widen the bind.
+ * and a configured API token. Hostnames, zone ids, and non-addresses are
+ * rejected so "localhost" aliases and DNS rebinding cannot widen the bind.
  */
 export function resolveListenHost(input: {
   host?: string
@@ -40,8 +48,8 @@ export function resolveListenHost(input: {
   hasToken: boolean
 }): { ok: true; host: string } | { ok: false; error: string } {
   const raw = (input.host ?? '').trim()
-  const normalized = raw === '' || raw === 'localhost' ? '127.0.0.1' : raw
-  if (LOOPBACKS.has(normalized)) {
+  const normalized = raw === '' || raw.toLowerCase() === 'localhost' ? '127.0.0.1' : raw
+  if (isLoopbackAddress(normalized)) {
     return { ok: true, host: normalized }
   }
   if (!input.allowRemote) {
@@ -56,7 +64,7 @@ export function resolveListenHost(input: {
       error: 'COMPANION_API_TOKEN is required when binding off loopback.',
     }
   }
-  if (!isNumericAddress(normalized)) {
+  if (normalized.includes('%') || isIP(normalized) === 0) {
     return { ok: false, error: 'Listen host must be a numeric IP address.' }
   }
   return { ok: true, host: normalized }
@@ -65,6 +73,7 @@ export function resolveListenHost(input: {
 export function createImportScratchDir(): string {
   const dir = path.join(os.tmpdir(), `companion-imports-${randomBytes(8).toString('hex')}`)
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  fs.chmodSync(dir, 0o700)
   return dir
 }
 

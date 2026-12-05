@@ -63,6 +63,13 @@ describe('listen host policy', () => {
     expect(allowed).toEqual({ ok: true, host: '0.0.0.0' })
     const needsToken = resolveListenHost({ host: '0.0.0.0', allowRemote: true, hasToken: false })
     expect(needsToken.ok).toBe(false)
+    expect(resolveListenHost({ host: ':::', allowRemote: true, hasToken: true }).ok).toBe(false)
+    expect(resolveListenHost({ host: '::1%lo', allowRemote: true, hasToken: true }).ok).toBe(false)
+    expect(resolveListenHost({ host: '0:0:0:0:0:0:0:1', allowRemote: false, hasToken: false })).toEqual({
+      ok: true,
+      host: '0:0:0:0:0:0:0:1',
+    })
+    expect(resolveListenHost({ host: '::ffff:8.8.8.8', allowRemote: false, hasToken: true }).ok).toBe(false)
   })
 
   it('refuses to construct a server that would listen off loopback by default', () => {
@@ -103,6 +110,11 @@ describe('companion API authentication and imports', () => {
     })
     expect(await listed.json()).toEqual([])
     expect(fs.readFileSync(secret, 'utf8')).toContain('Ada')
+
+    const lower = await fetch(`${base}/api/characters`, {
+      headers: { authorization: `bearer ${TOKEN}` },
+    })
+    expect(lower.status).toBe(200)
   })
 
   it('refuses client filesystem paths even with a valid token', async () => {
