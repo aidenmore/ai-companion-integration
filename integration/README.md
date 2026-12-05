@@ -66,15 +66,19 @@ npm run dev
 
 ## API Reference
 
+The API binds to `127.0.0.1` by default. Every `/api` route and the Socket.io handshake require `Authorization: Bearer $COMPANION_API_TOKEN`. If you do not set the token, a loopback-only token is printed once when the server starts. Character import accepts card bytes only — client filesystem paths are rejected.
+
 ### Characters
 ```bash
-# Import a SillyTavern character card (PNG with embedded metadata)
-curl -X POST http://localhost:3000/api/characters/import \
+# Import a SillyTavern character card (PNG or JSON bytes, base64)
+curl -X POST http://127.0.0.1:3000/api/characters/import \
   -H "Content-Type: application/json" \
-  -d '{"filePath": "/path/to/character.png"}'
+  -H "Authorization: Bearer $COMPANION_API_TOKEN" \
+  -d "{\"base64Data\": \"$(base64 -w0 character.png)\"}"
 
 # List all loaded characters
-curl http://localhost:3000/api/characters
+curl http://127.0.0.1:3000/api/characters \
+  -H "Authorization: Bearer $COMPANION_API_TOKEN"
 
 # Get character details + relationship state
 curl http://localhost:3000/api/characters/:id

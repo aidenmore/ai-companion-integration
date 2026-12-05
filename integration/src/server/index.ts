@@ -38,10 +38,20 @@ import {
 
 import {
   createProvider,
+  MockProvider,
   type UnifiedLLMProvider,
 } from '../providers/dalai-provider'
 
 import { RelationshipEngine } from '../relationship/eros-bridge'
+import {
+  MAX_IMPORT_BYTES,
+  createImportScratchDir,
+  generateApiToken,
+  importScratchPath,
+  looksLikeCharacterCard,
+  resolveListenHost,
+  tokensMatch,
+} from './security'
 
 // --- Game Integration Types ---
 
@@ -94,6 +104,15 @@ const GAME_INTEGRATIONS: GameIntegration[] = [
 
 // --- Server Setup ---
 
+export interface CompanionServerOptions {
+  port?: number
+  host?: string
+  token?: string
+  allowRemote?: boolean
+  corsOrigin?: string | string[] | boolean
+  skipProviderInit?: boolean
+}
+
 export class CompanionServer {
   private app: express.Application
   private httpServer: ReturnType<typeof createServer>
@@ -102,23 +121,68 @@ export class CompanionServer {
   private provider: UnifiedLLMProvider | null = null
   private relationship: RelationshipEngine
   private port: number
+  private host: string
+  private token: string
+  private tokenWasGenerated: boolean
+  private skipProviderInit: boolean
+  private importDir: string
 
-  constructor(port: number = 3000) {
-    this.port = port
+  constructor(portOrOptions: number | CompanionServerOptions = 3000) {
+    const options: CompanionServerOptions = typeof portOrOptions === 'number'
+      ? { port: portOrOptions }
+      : portOrOptions
+    this.port = options.port ?? parseInt(process.env.PORT || '3000', 10)
+    const configuredToken = options.token ?? process.env.COMPANION_API_TOKEN ?? ''
+    const allowRemote = options.allowRemote ?? process.env.COMPANION_ALLOW_REMOTE === '1'
+    const resolved = resolveListenHost({
+      host: options.host ?? process.env.COMPANION_HOST,
+      allowRemote,
+      hasToken: configuredToken.length > 0,
+    })
+    if (!resolved.ok) {
+      throw new Error('error' in resolved ? resolved.error : 'invalid listen host')
+    }
+    this.host = resolved.host
+    this.tokenWasGenerated = configuredToken.length === 0
+    this.token = configuredToken || generateApiToken()
+    this.skipProviderInit = options.skipProviderInit === true
+    this.importDir = createImportScratchDir()
     this.app = express()
     this.httpServer = createServer(this.app)
+    const corsOrigin = options.corsOrigin ?? process.env.COMPANION_CORS_ORIGIN ?? false
     this.io = new SocketServer(this.httpServer, {
-      cors: { origin: '*' },
+      cors: { origin: corsOrigin },
     })
     this.relationship = new RelationshipEngine(process.env.EROS_API_URL)
-    this.setupMiddleware()
+    this.setupMiddleware(corsOrigin)
     this.setupRoutes()
     this.setupSocketHandlers()
   }
 
-  private setupMiddleware(): void {
-    this.app.use(cors())
-    this.app.use(express.json({ limit: '50mb' })) // Large limit for PNG card uploads
+  get apiToken(): string {
+    return this.token
+  }
+
+  get importDirectory(): string {
+    return this.importDir
+  }
+
+  private setupMiddleware(corsOrigin: string | string[] | boolean): void {
+    this.app.use(cors({ origin: corsOrigin }))
+    this.app.use(express.json({ limit: '12mb' }))
+    this.app.use((req, res, next) => {
+      if (req.method === 'GET' && req.path === '/') {
+        next()
+        return
+      }
+      const header = req.header('authorization') || ''
+      const presented = header.startsWith('Bearer ') ? header.slice('Bearer '.length) : ''
+      if (!tokensMatch(presented, this.token)) {
+        res.status(401).json({ error: 'unauthorized' })
+        return
+      }
+      next()
+    })
   }
 
   private setupRoutes(): void {
@@ -157,41 +221,56 @@ export class CompanionServer {
     })
 
     this.app.post('/api/characters/import', async (req, res) => {
+      const { filePath, directory, base64Data } = req.body ?? {}
+      if (directory || filePath) {
+        res.status(400).json({ error: 'Filesystem paths are not accepted. Upload the card bytes instead.' })
+        return
+      }
+      if (typeof base64Data !== 'string' || base64Data.length === 0) {
+        res.status(400).json({ error: 'base64Data is required' })
+        return
+      }
+
+      let buffer: Buffer
       try {
-        const { filePath, directory, base64Data, fileName } = req.body
+        buffer = Buffer.from(base64Data, 'base64')
+      } catch {
+        res.status(400).json({ error: 'invalid upload' })
+        return
+      }
+      if (buffer.length === 0) {
+        res.status(400).json({ error: 'invalid upload' })
+        return
+      }
+      if (buffer.length > MAX_IMPORT_BYTES) {
+        res.status(413).json({ error: 'upload exceeds size limit' })
+        return
+      }
+      if (!looksLikeCharacterCard(buffer)) {
+        res.status(400).json({ error: 'upload must be a PNG or JSON character card' })
+        return
+      }
 
-        if (directory) {
-          const chars = importCharacterDirectory(directory)
-          for (const char of chars) {
-            this.characters.set(char.id, char)
-          }
-          res.json({ imported: chars.length, characters: chars.map(c => ({ id: c.id, name: c.name })) })
-          return
+      const tmpPath = importScratchPath(this.importDir)
+      try {
+        fs.writeFileSync(tmpPath, buffer, { flag: 'wx', mode: 0o600 })
+        const card = readCharacterCard(tmpPath)
+        const char = toUnifiedCharacter(card)
+        if (!char.name) {
+          throw new Error('missing name')
         }
-
-        if (base64Data && fileName) {
-          const buffer = Buffer.from(base64Data, 'base64')
-          const tmpPath = path.join(require('os').tmpdir(), fileName)
-          fs.writeFileSync(tmpPath, buffer)
-          const card = readCharacterCard(tmpPath)
-          const char = toUnifiedCharacter(card)
-          this.characters.set(char.id, char)
+        this.characters.set(char.id, char)
+        res.json({ imported: 1, character: { id: char.id, name: char.name } })
+      } catch {
+        if (!res.headersSent) {
+          res.status(400).json({ error: 'could not import character card' })
+        }
+      } finally {
+        try {
           fs.unlinkSync(tmpPath)
-          res.json({ imported: 1, character: { id: char.id, name: char.name } })
-          return
+        } catch {
+          // The scratch file is removed even when parsing fails.
         }
-
-        if (filePath) {
-          const card = readCharacterCard(filePath)
-          const char = toUnifiedCharacter(card)
-          this.characters.set(char.id, char)
-          res.json({ imported: 1, character: { id: char.id, name: char.name } })
-          return
-        }
-
-        res.status(400).json({ error: 'Provide filePath, directory, or base64Data+fileName' })
-      } catch (err) {
-        res.status(500).json({ error: (err as Error).message })
       }
     })
 
@@ -278,9 +357,9 @@ export class CompanionServer {
           provider: this.provider.name,
           timestamp: Date.now(),
         })
-      } catch (err) {
-        console.error('[Chat] Error:', err)
-        res.status(500).json({ error: (err as Error).message })
+      } catch {
+        console.error('[Chat] Error')
+        res.status(500).json({ error: 'chat failed' })
       }
     })
 
@@ -383,13 +462,26 @@ export class CompanionServer {
         const audioBuffer = Buffer.from(await response.arrayBuffer())
         res.set('Content-Type', 'audio/mpeg')
         res.send(audioBuffer)
-      } catch (err) {
-        res.status(500).json({ error: (err as Error).message })
+      } catch {
+        res.status(500).json({ error: 'tts failed' })
       }
     })
   }
 
   private setupSocketHandlers(): void {
+    this.io.use((socket, next) => {
+      const authToken = typeof socket.handshake.auth?.token === 'string' ? socket.handshake.auth.token : ''
+      const header = socket.handshake.headers.authorization
+      const headerToken = typeof header === 'string' && header.startsWith('Bearer ')
+        ? header.slice('Bearer '.length)
+        : ''
+      if (!tokensMatch(authToken || headerToken, this.token)) {
+        next(new Error('unauthorized'))
+        return
+      }
+      next()
+    })
+
     // Socket.io for streaming responses and real-time avatar updates
     this.io.on('connection', (socket) => {
       console.log('[Socket.io] Client connected:', socket.id)
@@ -436,8 +528,8 @@ export class CompanionServer {
             animation: response.animation || avatarExpr.animation,
             relationship: updatedState.dimensions,
           })
-        } catch (err) {
-          socket.emit('error', { message: (err as Error).message })
+        } catch {
+          socket.emit('error', { message: 'chat failed' })
         }
       })
 
@@ -462,43 +554,63 @@ export class CompanionServer {
     console.log(`[Server] Loaded ${chars.length} characters from ${dir}`)
   }
 
+  listeningAddress(): { address: string; port: number } | null {
+    const addr = this.httpServer.address()
+    if (!addr || typeof addr === 'string') return null
+    return { address: addr.address, port: addr.port }
+  }
+
   /**
-   * Start the server.
+   * Start the server. Binds to numeric loopback unless remote access was
+   * explicitly allowed at construction time.
    */
-  async start(): Promise<void> {
-    // Initialize provider
-    this.provider = await createProvider()
+  async start(): Promise<{ host: string; port: number }> {
+    if (this.skipProviderInit) {
+      this.provider = new MockProvider()
+    } else {
+      this.provider = await createProvider()
+    }
 
     // Start relationship decay timer
     this.relationship.startDecayTimer()
 
-    this.httpServer.listen(this.port, () => {
-      console.log(`
+    await new Promise<void>((resolve, reject) => {
+      this.httpServer.once('error', reject)
+      this.httpServer.listen(this.port, this.host, () => resolve())
+    })
+
+    const bound = this.listeningAddress()
+    const port = bound?.port ?? this.port
+    const tokenLine = this.tokenWasGenerated
+      ? `║  API token:    ${this.token.padEnd(37)}║\n`
+      : ''
+    console.log(`
 ╔══════════════════════════════════════════════════════╗
 ║     Unified AI Companion Platform v0.1.0             ║
 ║     Integrating 8 repos into one companion           ║
 ╠══════════════════════════════════════════════════════╣
-║  REST API:     http://localhost:${this.port}              ║
-║  Socket.io:    ws://localhost:${this.port}              ║
-║  Provider:     ${this.provider.name.padEnd(37)}║
+║  REST API:     http://${this.host}:${port}              ║
+║  Socket.io:    ws://${this.host}:${port}              ║
+║  Provider:     ${(this.provider?.name || 'pending').padEnd(37)}║
 ║  Characters:   ${String(this.characters.size).padEnd(37)}║
 ║  Games:        ${String(GAME_INTEGRATIONS.filter(g => g.available).length).padEnd(37)}║
-╠══════════════════════════════════════════════════════╣
-║  Endpoints:                                           ║
-║  GET  /api/characters   — List characters             ║
-║  POST /api/chat          — Chat with companion         ║
-║  GET  /api/games         — Game integrations           ║
-║  POST /api/tts           — Text-to-speech (ElevenLabs) ║
-║  GET  /api/providers     — LLM provider status         ║
+${tokenLine}╠══════════════════════════════════════════════════════╣
+║  Auth: Bearer token on every /api and socket call    ║
+║  Import: POST base64 card bytes (no filesystem paths)║
 ╚══════════════════════════════════════════════════════╝
 `)
-    })
+    return { host: this.host, port }
   }
 
   stop(): void {
     this.relationship.stopDecayTimer()
     this.io.close()
     this.httpServer.close()
+    try {
+      fs.rmSync(this.importDir, { recursive: true, force: true })
+    } catch {
+      // Scratch dir cleanup is best-effort on shutdown.
+    }
   }
 }
 
